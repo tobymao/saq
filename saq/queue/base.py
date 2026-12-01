@@ -535,7 +535,7 @@ class Queue(ABC):
 
         try:
             yield
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await asyncio.gather(
                 *[self.abort(child, "cancelled") for child in children],
                 return_exceptions=True,
