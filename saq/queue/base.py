@@ -509,7 +509,9 @@ class Queue(ABC):
                 await asyncio.sleep(poll_interval)
             return list(results.values())
 
-        return await wait_for(_map(), timeout)
+        if timeout:
+            return await wait_for(_map(), timeout)
+        return await _map()
 
     @asynccontextmanager
     async def batch(self) -> AsyncIterator[None]:
