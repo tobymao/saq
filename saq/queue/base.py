@@ -402,10 +402,7 @@ class Queue(ABC):
                         return
                 await asyncio.sleep(poll_interval)
 
-        if timeout:
-            await wait_for(listen(), timeout)
-        else:
-            await listen()
+        await wait_for(listen(), timeout)
 
     async def apply(
         self,
@@ -509,9 +506,7 @@ class Queue(ABC):
                 await asyncio.sleep(poll_interval)
             return list(results.values())
 
-        if timeout:
-            return await wait_for(_map(), timeout)
-        return await _map()
+        return await wait_for(_map(), timeout)
 
     @asynccontextmanager
     async def batch(self) -> AsyncIterator[None]:

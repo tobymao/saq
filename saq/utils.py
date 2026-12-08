@@ -80,10 +80,12 @@ async def wait_for(awaitable: t.Awaitable, timeout: float | None) -> t.Any:
     it races a completing future inside a nested wait_for (bpo-42130) - e.g. the
     waits inside psycopg's connection pool - deadlocking a task that polls in a
     loop, like Queue.listen. Cancel repeatedly until the task actually finishes.
+
+    A timeout of None or 0 means no limit.
     """
     task = asyncio.ensure_future(awaitable)
     try:
-        done, _ = await asyncio.wait({task}, timeout=timeout)
+        done, _ = await asyncio.wait({task}, timeout=timeout or None)
         if done:
             return task.result()
         raise TimeoutError
