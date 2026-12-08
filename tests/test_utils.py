@@ -47,6 +47,14 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await wait_for(boom(), 1)
 
+        async def slow() -> int:
+            await asyncio.sleep(0.05)
+            return 42
+
+        # A timeout of 0 means no limit, the same as None.
+        self.assertEqual(await wait_for(slow(), 0), 42)
+        self.assertEqual(await wait_for(slow(), None), 42)
+
     async def test_wait_for_swallowed_cancellation(self) -> None:
         """wait_for must not hang when the task swallows its first cancellation.
 

@@ -402,10 +402,7 @@ class Queue(ABC):
                         return
                 await asyncio.sleep(poll_interval)
 
-        if timeout:
-            await wait_for(listen(), timeout)
-        else:
-            await listen()
+        await wait_for(listen(), timeout)
 
     async def apply(
         self,

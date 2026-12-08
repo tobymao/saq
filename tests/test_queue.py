@@ -417,6 +417,9 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.queue.map("echo", [{"a": 1}]), [1])
         self.assertEqual(await self.queue.map("echo", [{"a": 1}, {"a": 2}]), [1, 2])
         self.assertEqual(await self.queue.map("echo", [{}, {"a": 2}], timeout=10, a=3), [3, 2])
+        # timeout=0 means no limit, as documented
+        self.assertEqual(await self.queue.map("echo", [{"a": 1}], timeout=0), [1])
+        self.assertEqual(await self.queue.apply("echo", a=1, timeout=0), 1)
         with self.assertRaises(JobError):
             await self.queue.map("error", [{}, {}])
 
