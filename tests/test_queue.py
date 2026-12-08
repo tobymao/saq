@@ -470,6 +470,25 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         await job.refresh()
         self.assertEqual(job.status, Status.ABORTED)
 
+    async def test_batch_cancelled(self) -> None:
+        enqueued = asyncio.Event()
+        jobs = []
+
+        async def producer() -> None:
+            async with self.queue.batch():
+                jobs.append(await self.enqueue("echo", a=1))
+                enqueued.set()
+                await asyncio.sleep(10)
+
+        task = asyncio.create_task(producer())
+        await enqueued.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        await jobs[0].refresh()
+        self.assertEqual(jobs[0].status, Status.ABORTED)
+
     async def test_before_enqueue(self) -> None:
         called_with_job = None
 
