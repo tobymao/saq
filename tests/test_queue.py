@@ -199,6 +199,18 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.count("incomplete"), 0)
         self.assertEqual(await self.count("active"), 0)
 
+    async def test_abort_finished_job(self) -> None:
+        # A finished job has nothing left to abort, so abort must leave it alone.
+        for status in (Status.COMPLETE, Status.FAILED, Status.ABORTED):
+            job = await self.enqueue("test", retries=2)
+            await self.dequeue()
+            await self.finish(job, status, result=1)
+            await self.queue.abort(job, "too late")
+            stored = await self.queue.job(job.key)
+            assert stored is not None
+            self.assertEqual(stored.status, status)
+            self.assertEqual(stored.result, 1)
+
     async def test_retry(self) -> None:
         job = await self.enqueue("test", retries=2)
         await self.dequeue()
@@ -629,6 +641,26 @@ class TestRedisQueue(TestQueue):
         self.assertEqual(job.status, Status.ABORTING)
         self.assertEqual(await self.queue.redis.get(job.abort_id), b"test")
 
+    async def test_reabort_active(self) -> None:
+        # An active job can be aborted again once the first abort_id has expired.
+        job = await self.enqueue("test", retries=2)
+        await self.dequeue()
+        await self.queue.abort(job, "first")
+        await self.queue.redis.delete(job.abort_id)
+        await self.queue.abort(job, "second")
+        self.assertEqual(await self.queue.redis.get(job.abort_id), b"second")
+        await job.refresh()
+        self.assertEqual(job.status, Status.ABORTING)
+        self.assertEqual(job.error, "second")
+
+    async def test_abort_finished_job_keeps_ttl(self) -> None:
+        job = await self.enqueue("test")
+        await self.dequeue()
+        await self.finish(job, Status.COMPLETE, result=1)
+        self.assertGreater(await self.queue.redis.ttl(job.id), 0)
+        await self.queue.abort(job, "too late")
+        self.assertGreater(await self.queue.redis.ttl(job.id), 0)
+
     @mock.patch("saq.utils.time")
     async def test_sweep(self, mock_time: MagicMock) -> None:
         mock_time.time.return_value = 1
@@ -825,6 +857,25 @@ class TestPostgresQueue(TestQueue):
         self.assertEqual(job2.status, Status.QUEUED)
         self.assertEqual(job3.status, Status.QUEUED)
         self.assertEqual(await self.count("active"), 2)
+
+    @mock.patch("saq.utils.time")
+    async def test_sweep_aborted_complete_job(self, mock_time: MagicMock) -> None:
+        # A late abort on a finished job must not let sweep throw its result away.
+        mock_time.time.return_value = 1
+        await self.enqueue("test", timeout=1)
+        job = await self.dequeue()
+        job.started = 1000
+        await self.queue.update(job, status=Status.ACTIVE)
+        await self.finish(job, Status.COMPLETE, result=1)
+        attempts = job.attempts
+        await self.queue.abort(job, "too late")
+
+        mock_time.time.return_value = 3
+        self.assertEqual(await self.queue.sweep(abort=0.01), [])
+        await job.refresh()
+        self.assertEqual(job.status, Status.COMPLETE)
+        self.assertEqual(job.result, 1)
+        self.assertEqual(job.attempts, attempts)
 
     async def test_sweep_jobs(self) -> None:
         job1 = await self.enqueue("test", ttl=1)
