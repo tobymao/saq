@@ -35,6 +35,12 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
         backoff = exponential_backoff(attempts=1, base_delay=1, max_delay=1, jitter=True)
         self.assertTrue(0 <= backoff < 1)
 
+    async def test_exponential_backoff_many_attempts(self) -> None:
+        self.assertEqual(
+            exponential_backoff(attempts=2000, base_delay=1.0, max_delay=60.0, jitter=False),
+            60.0,
+        )
+
     async def test_wait_for(self) -> None:
         async def value() -> int:
             return 42
