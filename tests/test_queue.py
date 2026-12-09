@@ -492,6 +492,30 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         await jobs[0].refresh()
         self.assertEqual(jobs[0].status, Status.ABORTED)
 
+    async def test_batch_ignores_other_tasks(self) -> None:
+        in_batch = asyncio.Event()
+        other_enqueued = asyncio.Event()
+        other_jobs = []
+
+        async def other() -> None:
+            await in_batch.wait()
+            other_jobs.append(await self.enqueue("echo", a=2))
+            other_enqueued.set()
+
+        task = asyncio.create_task(other())
+        with contextlib.suppress(ValueError):
+            async with self.queue.batch():
+                job = await self.enqueue("echo", a=1)
+                in_batch.set()
+                await other_enqueued.wait()
+                raise ValueError()
+        await task
+
+        await job.refresh()
+        self.assertEqual(job.status, Status.ABORTED)
+        await other_jobs[0].refresh()
+        self.assertEqual(other_jobs[0].status, Status.QUEUED)
+
     async def test_before_enqueue(self) -> None:
         called_with_job = None
 
