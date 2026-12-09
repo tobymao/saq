@@ -66,7 +66,9 @@ def exponential_backoff(
     """
     if max_delay is None:
         max_delay = float("inf")
-    backoff = min(max_delay, base_delay * 2 ** max(attempts - 1, 0))
+    # Bound the exponent: a float base_delay times an int above ~2**1024 raises
+    # OverflowError, while a float that grows past the max float becomes inf.
+    backoff = min(max_delay, base_delay * 2 ** min(max(attempts - 1, 0), 1023))
     if jitter:
         backoff = backoff * random()
     return backoff
