@@ -397,6 +397,24 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         await task
         self.assertEqual(counter["x"], 2)
 
+    async def test_listen_timeout_with_updates(self) -> None:
+        job = await self.enqueue("test")
+
+        async def touch() -> None:
+            for _ in range(20):
+                await asyncio.sleep(0.1)
+                await self.queue.update(job)
+
+        toucher = asyncio.create_task(touch())
+        start = time.monotonic()
+        # the timeout bounds the whole wait, so updates must not extend it
+        with self.assertRaises(TimeoutError):
+            await self.queue.listen([job.key], lambda *_: False, timeout=0.5)
+        self.assertLess(time.monotonic() - start, 1.5)
+        toucher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await toucher
+
     async def test_apply(self) -> None:
         worker = Worker(self.queue, functions=functions)
         task = asyncio.create_task(worker.start())

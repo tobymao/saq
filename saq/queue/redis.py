@@ -17,7 +17,7 @@ from saq.job import (
 )
 from saq.multiplexer import Multiplexer
 from saq.queue.base import Queue, logger
-from saq.utils import iscoroutinefunction, millis, now, now_seconds
+from saq.utils import iscoroutinefunction, millis, now, now_seconds, wait_for
 
 try:
     from redis import asyncio as aioredis
@@ -369,16 +369,21 @@ class RedisQueue(Queue):
         if not job_ids:
             return
 
-        async for message in self._pubsub.listen(*job_ids, timeout=timeout):
-            job_id = message["channel"]
-            job_key = self.job_key_from_id(job_id)
-            status = Status[message["data"].decode("utf-8").upper()]
-            if iscoroutinefunction(callback):
-                stop = await callback(job_key, status)
-            else:
-                stop = callback(job_key, status)
-            if stop:
-                break
+        async def listen() -> None:
+            # The multiplexer's timeout restarts with every message, so it is not
+            # passed on: timeout bounds the whole wait, as in Queue.listen.
+            async for message in self._pubsub.listen(*job_ids):
+                job_id = message["channel"]
+                job_key = self.job_key_from_id(job_id)
+                status = Status[message["data"].decode("utf-8").upper()]
+                if iscoroutinefunction(callback):
+                    stop = await callback(job_key, status)
+                else:
+                    stop = callback(job_key, status)
+                if stop:
+                    break
+
+        await wait_for(listen(), timeout)
 
     async def finish_abort(self, job: Job) -> None:
         await self.redis.delete(job.abort_id)
