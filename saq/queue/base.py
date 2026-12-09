@@ -503,7 +503,8 @@ class Queue(ABC):
                         results[key] = exc
                     elif job.status in TERMINAL_STATUSES:
                         results[key] = job.result
-                await asyncio.sleep(poll_interval)
+                if any(v is incomplete for v in results.values()):
+                    await asyncio.sleep(poll_interval)
             return list(results.values())
 
         return await wait_for(_map(), timeout)

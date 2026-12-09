@@ -464,6 +464,21 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(mock_sleep.call_count, 2)
             mock_sleep.assert_called_with(0.123)
 
+    async def test_map_returns_when_done(self) -> None:
+        job = Job(function="echo", kwargs={"a": 42}, key="map-done", queue=self.queue)
+
+        async def sleep_side_effect(delay):
+            if delay == 0.123:
+                await self.queue.finish(job, Status.COMPLETE, result=42)
+
+        with mock.patch("asyncio.sleep", side_effect=sleep_side_effect) as mock_sleep:
+            self.assertEqual(await self.queue.apply(job, poll_interval=0.123), 42)
+
+        # the job finished during the first poll interval, so the next poll returns
+        # its result without sleeping again
+        polls = [c for c in mock_sleep.call_args_list if c.args == (0.123,)]
+        self.assertEqual(len(polls), 1)
+
     async def test_batch(self) -> None:
         with contextlib.suppress(ValueError):
             async with self.queue.batch():
