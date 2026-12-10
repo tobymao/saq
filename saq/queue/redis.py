@@ -12,6 +12,7 @@ import typing as t
 
 from saq.errors import MissingDependencyError
 from saq.job import (
+    TERMINAL_STATUSES,
     Job,
     Status,
 )
@@ -21,6 +22,7 @@ from saq.utils import iscoroutinefunction, millis, now, now_seconds
 
 try:
     from redis import asyncio as aioredis
+    from redis.exceptions import WatchError
 except ModuleNotFoundError as e:
     raise MissingDependencyError(
         "Missing dependencies for Redis. Install them with `pip install saq[redis]`."
@@ -317,18 +319,33 @@ class RedisQueue(Queue):
     async def abort(self, job: Job, error: str, ttl: float = 5) -> None:
         async with self._op_sem:
             async with self.redis.pipeline(transaction=True) as pipe:
-                job.status = Status.ABORTING
-                job.error = error
+                while True:
+                    try:
+                        await pipe.watch(job.id)
+                        stored = self.deserialize(await pipe.get(job.id))
+                        if stored and stored.status in TERMINAL_STATUSES:
+                            # already finished, nothing left to abort
+                            return
 
-                dequeued, incomplete, active, *_ = await (
-                    pipe.lrem(self._queued, 0, job.id)
-                    .zrem(self._incomplete, job.id)
-                    .lrem(self._active, 0, job.id)
-                    .set(job.id, self.serialize(job))
-                    .setex(job.abort_id, ttl, error)
-                    .publish(job.id, job.status)
-                    .execute()
-                )
+                        pipe.multi()
+                        previous = job.status, job.error
+                        job.status = Status.ABORTING
+                        job.error = error
+
+                        dequeued, incomplete, active, *_ = await (
+                            pipe.lrem(self._queued, 0, job.id)
+                            .zrem(self._incomplete, job.id)
+                            .lrem(self._active, 0, job.id)
+                            .set(job.id, self.serialize(job))
+                            .setex(job.abort_id, ttl, error)
+                            .publish(job.id, job.status)
+                            .execute()
+                        )
+                        break
+                    except WatchError:
+                        # the job changed under us, so undo and read it again
+                        job.status, job.error = previous
+                        continue
 
             # A job scheduled for later, or waiting out a retry delay, is in neither
             # queued nor active, so no worker will pick it up to finish the abort.

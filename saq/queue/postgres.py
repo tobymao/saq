@@ -15,6 +15,7 @@ from textwrap import dedent
 
 from saq.errors import MissingDependencyError
 from saq.job import (
+    TERMINAL_STATUSES,
     Job,
     Status,
 )
@@ -581,6 +582,9 @@ class PostgresQueue(Queue):
     async def abort(self, job: Job, error: str, ttl: float = 5) -> None:
         async with self.pool.connection() as conn:
             status = await self.get_job_status(job.key, for_update=True, connection=conn)
+            if status in TERMINAL_STATUSES:
+                # already finished, nothing left to abort
+                return
             if not status or status == Status.QUEUED:
                 await self.finish(job, Status.ABORTED, error=error, connection=conn)
             else:
