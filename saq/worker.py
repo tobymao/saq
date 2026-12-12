@@ -373,7 +373,15 @@ class Worker(t.Generic[CtxType]):
             if task_ctx["aborted"] is None:
                 await job.finish(Status.COMPLETE, result=result)
         except asyncio.CancelledError:
-            if not job or task_ctx is None:
+            if not job or context is None:
+                return False
+
+            if task_ctx is None:
+                # An abort may have been recorded while before_process was running.
+                if self.event.is_set():
+                    stored = await self.queue.job(job.key)
+                    if stored is not None and stored.status == Status.ACTIVE:
+                        await job.retry("cancelled")
                 return False
 
             task = task_ctx["task"]

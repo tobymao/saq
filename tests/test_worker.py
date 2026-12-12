@@ -217,6 +217,50 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.error, "cancelled")
         loop.close()
 
+    async def start_job_in_before_process(self) -> Job:
+        entered = asyncio.Event()
+
+        async def before_process(ctx: Context) -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.worker.before_process = [before_process]
+        job = await self.enqueue("noop", timeout=0, heartbeat=0)
+        self.worker.tasks.add(asyncio.create_task(self.worker.process()))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await job.refresh()
+        self.assertEqual(job.status, Status.ACTIVE)
+        return job
+
+    async def test_stop_during_before_process_requeues_job(self) -> None:
+        job = await self.start_job_in_before_process()
+        await self.worker.stop()
+
+        await job.refresh()
+        self.assertEqual(job.status, Status.QUEUED)
+        self.assertEqual(job.error, "cancelled")
+        self.assertEqual(job.started, 0)
+        self.assertEqual(job.attempts, 1)
+
+    async def test_stop_during_before_process_preserves_abort(self) -> None:
+        job = await self.start_job_in_before_process()
+        await job.abort("operator request")
+        await self.worker.stop()
+
+        await job.refresh()
+        self.assertIn(job.status, (Status.ABORTING, Status.ABORTED))
+        self.assertEqual(job.error, "operator request")
+        self.assertEqual(await self.queue.count("queued"), 0)
+
+    async def test_before_process_cancellation_without_stop_does_not_retry(self) -> None:
+        async def before_process(ctx: Context) -> None:
+            raise asyncio.CancelledError
+
+        self.worker.before_process = [before_process]
+        await self.enqueue("noop")
+        self.assertFalse(await self.worker.process())
+        self.assertEqual(await self.queue.count("queued"), 0)
+
     @mock.patch("saq.worker.logger")
     async def test_hooks(self, _mock_logger: MagicMock) -> None:
         x = {"before": 0, "after": 0}
