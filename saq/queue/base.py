@@ -388,6 +388,7 @@ class Queue(ABC):
             timeout: if timeout is truthy, wait for timeout seconds
             poll_interval: Number of seconds between checking job status (default 0.5)
         """
+        job_keys = list(job_keys)
 
         async def listen() -> None:
             while True:
