@@ -409,6 +409,39 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
 
         task.cancel()
 
+    async def test_listen_with_generator_keys(self) -> None:
+        job = await self.enqueue("test")
+        observed = asyncio.Event()
+        statuses = []
+
+        async def listen(job_key: str, status: Status) -> bool:
+            self.assertEqual(job.key, job_key)
+            statuses.append(status)
+            if status == Status.QUEUED:
+                observed.set()
+                await self.finish(job, Status.COMPLETE, result=42)
+                return False
+            return status == Status.COMPLETE
+
+        async def notify_until_observed() -> None:
+            # Redis listens for notifications; the other backends poll immediately.
+            while not observed.is_set():
+                await self.queue.notify(job)
+                await asyncio.sleep(0.01)
+
+        notifier = asyncio.create_task(notify_until_observed())
+        try:
+            await self.queue.listen(
+                (key for key in [job.key]), listen, timeout=2, poll_interval=0.01
+            )
+        finally:
+            notifier.cancel()
+            await asyncio.gather(notifier, return_exceptions=True)
+
+        self.assertIn(Status.QUEUED, statuses)
+        self.assertEqual(statuses[-1], Status.COMPLETE)
+        self.assertEqual((await self.queue.job(job.key)).result, 42)
+
     async def test_map(self) -> None:
         worker = Worker(self.queue, functions=functions)
         task = asyncio.create_task(worker.start())
