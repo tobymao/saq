@@ -834,6 +834,39 @@ class TestWorkerRedisQueue(TestWorker):
         self.queue = await self.create_queue()
         self.worker = Worker(self.queue, functions=FUNCTIONS)
 
+    async def test_sweep_runs_a_job_once_when_it_reads_it_before_it_is_active(self) -> None:
+        # The worker moves the job to the active list, then marks it active: hold that write
+        # until a sweep has read the job, as a sweep landing in between would.
+        runs: list[int] = []
+
+        async def handler(ctx: Context) -> None:
+            runs.append(ctx["job"].attempts)
+            await asyncio.sleep(0.2)
+
+        self.worker.functions["handler"] = handler
+        moved, swept = asyncio.Event(), asyncio.Event()
+        update = self.queue.update
+
+        async def held(job: Job, **kwargs: t.Any) -> None:
+            if kwargs.get("status") == Status.ACTIVE and not swept.is_set():
+                moved.set()
+                await swept.wait()
+            await update(job, **kwargs)
+
+        job = await self.enqueue("handler", retries=2)
+        with mock.patch.object(self.queue, "update", held):
+            first = asyncio.create_task(self.worker.process())
+            await moved.wait()
+            try:
+                await self.queue.sweep(abort=0.1)
+            finally:
+                swept.set()
+            second = asyncio.create_task(self.worker.process())
+            await first
+            await job.refresh(0)
+            second.cancel()
+        self.assertEqual((runs, job.status), ([1], Status.COMPLETE))
+
 
 class TestWorkerPostgresQueue(TestWorker):
     async def asyncSetUp(self) -> None:
