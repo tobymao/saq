@@ -86,6 +86,9 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
     async def finish(self, job: Job, status: Status, **kwargs: t.Any) -> None:
         await self.queue.finish(job, status, **kwargs)
 
+    async def notify_until_observed(self, job: Job, observed: asyncio.Event) -> None:
+        """A backend that polls its own store needs no notification to see the job."""
+
     async def test_enqueue_job(self) -> None:
         job = Job("test")
         self.assertEqual(await self.enqueue(job), await self.queue.job(job.key))
@@ -409,6 +412,31 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
 
         task.cancel()
 
+    async def test_listen_with_generator_keys(self) -> None:
+        job = await self.enqueue("test")
+        observed = asyncio.Event()
+        statuses = []
+
+        async def listen(job_key: str, status: Status) -> bool:
+            self.assertEqual(job.key, job_key)
+            statuses.append(status)
+            if status == Status.QUEUED:
+                observed.set()
+                await self.finish(job, Status.COMPLETE, result=42)
+                return False
+            return status == Status.COMPLETE
+
+        notifier = asyncio.create_task(self.notify_until_observed(job, observed))
+        try:
+            await self.queue.listen(iter([job.key]), listen, timeout=2, poll_interval=0.01)
+        finally:
+            notifier.cancel()
+            await asyncio.gather(notifier, return_exceptions=True)
+
+        self.assertIn(Status.QUEUED, statuses)
+        self.assertEqual(statuses[-1], Status.COMPLETE)
+        self.assertEqual((await self.queue.job(job.key)).result, 42)
+
     async def test_map(self) -> None:
         worker = Worker(self.queue, functions=functions)
         task = asyncio.create_task(worker.start())
@@ -540,6 +568,13 @@ class TestRedisQueue(TestQueue):
     async def asyncSetUp(self) -> None:
         self.create_queue = create_redis_queue
         self.queue: RedisQueue = await self.create_queue()
+
+    async def notify_until_observed(self, job: Job, observed: asyncio.Event) -> None:
+        # Redis listen() only sees a job once it is notified after subscribing, so keep
+        # notifying until the listener has reported the job.
+        while not observed.is_set():
+            await self.queue.notify(job)
+            await asyncio.sleep(0.01)
 
     async def test_enqueue_scheduled(self) -> None:
         scheduled = time.time() + 10
