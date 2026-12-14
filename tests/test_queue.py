@@ -18,7 +18,7 @@ from saq.errors import InvalidUrlError
 from saq.job import Job, Status
 from saq.queue import JobError, Queue
 from saq.queue.postgres import PostgresQueue
-from saq.utils import uuid1
+from saq.utils import now, uuid1
 from saq.worker import Worker
 from tests.helpers import (
     cleanup_queue,
@@ -28,6 +28,7 @@ from tests.helpers import (
     serve_http_proxy,
     setup_postgres,
     teardown_postgres,
+    wait_for_status,
 )
 
 if t.TYPE_CHECKING:
@@ -691,18 +692,129 @@ class TestRedisQueue(TestQueue):
             {
                 job1.id,
                 job2.id,
-                job3.id,
                 job4.id,
             },
         )
         await job1.refresh()
         await job2.refresh()
-        await job3.refresh()
         self.assertEqual(job1.status, Status.ABORTED)
         self.assertEqual(job1.error, "swept")
         self.assertEqual(job2.status, Status.QUEUED)
+        self.assertEqual(await self.count("active"), 3)
+
+        # job3 was dequeued but never marked active: it is swept once a second sweep finds
+        # it unchanged.
+        await self.queue.redis.delete(self.queue._sweep)
+        self.assertEqual(await self.queue.sweep(abort=0.01), [job3.id])
+        await job3.refresh()
         self.assertEqual(job3.status, Status.QUEUED)
         self.assertEqual(await self.count("active"), 2)
+
+    async def test_sweep_skips_a_job_its_worker_is_marking_active(self) -> None:
+        # A worker moves a job to the active list, then marks it active: a sweep in between
+        # must leave it alone.
+        job = await self.enqueue("test", retries=2)
+        dequeued = await self.dequeue()
+        self.assertEqual(await self.queue.sweep(abort=0.01), [])
+        dequeued.started = now()
+        dequeued.attempts += 1
+        await self.queue.update(dequeued, status=Status.ACTIVE)
+        await self.queue.redis.delete(self.queue._sweep)
+        self.assertEqual(await self.queue.sweep(abort=0.01), [])
+        await job.refresh()
+        self.assertEqual((job.status, job.attempts), (Status.ACTIVE, 1))
+        self.assertEqual(await self.count("active"), 1)
+        self.assertEqual(await self.count("queued"), 0)
+
+    @mock.patch("saq.utils.time")
+    async def test_sweep_skips_a_job_that_changed_since_it_was_read(
+        self, mock_time: MagicMock
+    ) -> None:
+        mock_time.time.return_value = 1
+        job = await self.enqueue("test", heartbeat=1, retries=2)
+        running = await self.dequeue()
+        running.attempts += 1
+        await self.queue.update(running, status=Status.ACTIVE)
+        mock_time.time.return_value = 3
+
+        # The job is stuck when the sweep reads it, and its worker heartbeats before the
+        # sweep aborts it.
+        abort_swept = self.queue._abort_swept
+
+        async def heartbeat_first(*args: t.Any, **kwargs: t.Any) -> bool:
+            await self.queue.update(running)
+            return await abort_swept(*args, **kwargs)
+
+        with mock.patch.object(self.queue, "_abort_swept", heartbeat_first):
+            self.assertEqual(await self.queue.sweep(abort=0.01), [])
+        await job.refresh()
+        self.assertEqual((job.status, job.attempts), (Status.ACTIVE, 1))
+        self.assertIsNone(await self.queue.redis.get(job.abort_id))
+        self.assertEqual(await self.count("active"), 1)
+
+    @mock.patch("saq.utils.time")
+    async def test_sweep_leaves_a_job_its_worker_completed(self, mock_time: MagicMock) -> None:
+        mock_time.time.return_value = 1
+        job = await self.enqueue("test", heartbeat=1, retries=2)
+        running = await self.dequeue()
+        running.attempts += 1
+        await self.queue.update(running, status=Status.ACTIVE)
+        mock_time.time.return_value = 3
+
+        # The worker completes the job while the sweep waits for its abort.
+        sweep = asyncio.create_task(self.queue.sweep(abort=5))
+        await wait_for_status(job, Status.ABORTING)
+        await self.queue.finish(running, Status.COMPLETE, result=1)
+
+        self.assertEqual(await sweep, [job.id])
+        await job.refresh()
+        self.assertEqual((job.status, job.result, job.attempts), (Status.COMPLETE, 1, 1))
+        self.assertEqual(await self.count("queued"), 0)
+        self.assertEqual(await self.count("incomplete"), 0)
+
+    async def test_sweep_leaves_a_job_its_worker_marks_active_during_the_abort(self) -> None:
+        # A worker stalled between the move and its active write past two sweeps resumes while
+        # the sweep waits for the abort: it marks the job active and runs it.
+        job = await self.enqueue("test", retries=2)
+        running = await self.dequeue()
+        self.assertEqual(await self.queue.sweep(abort=0.01), [])
+        await self.queue.redis.delete(self.queue._sweep)
+
+        async def resume() -> None:
+            await wait_for_status(self.queue.copy(job), Status.ABORTING)
+            running.started = now()
+            running.attempts += 1
+            await self.queue.update(running, status=Status.ACTIVE)
+
+        resumed = asyncio.create_task(resume())
+        self.assertEqual(await self.queue.sweep(abort=0.5), [job.id])
+        await resumed
+        await job.refresh()
+        self.assertEqual((job.status, job.attempts), (Status.ACTIVE, 1))
+        self.assertEqual(await self.count("queued"), 0)
+
+    async def test_sweep_retries_the_stored_record(self) -> None:
+        # A dead worker's job is retried from its stored record, so its attempts are counted.
+        job = await self.enqueue("test", retries=3)
+        await self.dequeue()
+        stored = await self.queue.job(job.key)
+        assert stored is not None
+        stored.attempts = 2
+        await self.queue.redis.set(job.id, self.queue.serialize(stored))
+        self.assertEqual(await self.queue.sweep(abort=0.01), [])
+        await self.queue.redis.delete(self.queue._sweep)
+
+        abort_swept = self.queue._abort_swept
+
+        async def worker_aborts(swept: Job, *args: t.Any, **kwargs: t.Any) -> bool:
+            aborted = await abort_swept(swept, *args, **kwargs)
+            swept.attempts = 0  # what the sweep holds must not be what it retries
+            return aborted
+
+        with mock.patch.object(self.queue, "_abort_swept", worker_aborts):
+            self.assertEqual(await self.queue.sweep(abort=0.01), [job.id])
+        await job.refresh()
+        self.assertEqual((job.status, job.attempts), (Status.QUEUED, 2))
 
     async def test_job_key(self) -> None:
         self.assertEqual("a", self.queue.job_key_from_id(self.queue.job_id("a")))
