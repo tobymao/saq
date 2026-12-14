@@ -86,6 +86,9 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
     async def finish(self, job: Job, status: Status, **kwargs: t.Any) -> None:
         await self.queue.finish(job, status, **kwargs)
 
+    async def notify_until_observed(self, job: Job, observed: asyncio.Event) -> None:
+        """A backend that polls its own store needs no notification to see the job."""
+
     async def test_enqueue_job(self) -> None:
         job = Job("test")
         self.assertEqual(await self.enqueue(job), await self.queue.job(job.key))
@@ -423,17 +426,9 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
                 return False
             return status == Status.COMPLETE
 
-        async def notify_until_observed() -> None:
-            # Redis listens for notifications; the other backends poll immediately.
-            while not observed.is_set():
-                await self.queue.notify(job)
-                await asyncio.sleep(0.01)
-
-        notifier = asyncio.create_task(notify_until_observed())
+        notifier = asyncio.create_task(self.notify_until_observed(job, observed))
         try:
-            await self.queue.listen(
-                (key for key in [job.key]), listen, timeout=2, poll_interval=0.01
-            )
+            await self.queue.listen(iter([job.key]), listen, timeout=2, poll_interval=0.01)
         finally:
             notifier.cancel()
             await asyncio.gather(notifier, return_exceptions=True)
@@ -573,6 +568,13 @@ class TestRedisQueue(TestQueue):
     async def asyncSetUp(self) -> None:
         self.create_queue = create_redis_queue
         self.queue: RedisQueue = await self.create_queue()
+
+    async def notify_until_observed(self, job: Job, observed: asyncio.Event) -> None:
+        # Redis listen() only sees a job once it is notified after subscribing, so keep
+        # notifying until the listener has reported the job.
+        while not observed.is_set():
+            await self.queue.notify(job)
+            await asyncio.sleep(0.01)
 
     async def test_enqueue_scheduled(self) -> None:
         scheduled = time.time() + 10

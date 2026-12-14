@@ -383,7 +383,7 @@ class Queue(ABC):
         Listen to updates on jobs.
 
         Args:
-            job_keys: sequence of job keys
+            job_keys: iterable of job keys
             callback: callback function, if it returns truthy, break
             timeout: if timeout is truthy, wait for timeout seconds
             poll_interval: Number of seconds between checking job status (default 0.5)
