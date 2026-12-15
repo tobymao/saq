@@ -51,6 +51,8 @@ def exponential_backoff(
     base_delay: float,
     max_delay: float | None = None,
     jitter: bool = True,
+    *,
+    multiplier: float = 2,
 ) -> float:
     """
     Get the next delay for retries in exponential backoff.
@@ -60,13 +62,14 @@ def exponential_backoff(
         base_delay: Base delay, in seconds
         max_delay: Max delay, in seconds. If None (default), there is no max.
         jitter: If True, add a random jitter to the delay
+        multiplier: Factor applied to the delay for each subsequent retry.
 
     Returns:
         Delay in seconds
     """
     if max_delay is None:
         max_delay = float("inf")
-    backoff = min(max_delay, base_delay * 2 ** max(attempts - 1, 0))
+    backoff = min(max_delay, base_delay * multiplier ** max(attempts - 1, 0))
     if jitter:
         backoff = backoff * random()
     return backoff
