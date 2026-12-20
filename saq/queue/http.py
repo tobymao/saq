@@ -110,6 +110,7 @@ class HttpQueue(Queue):
         url: The url to hit.
         name: name of the queue (default "default")
         session_callback: optional callback to create a new ClientSession
+        retry_backoff: multiplier for successive HTTP retry delays (default 2.0).
     """
 
     @classmethod
@@ -183,6 +184,7 @@ class HttpQueue(Queue):
                     base_delay=self.retry_delay,
                     max_delay=None,
                     jitter=self.retry_jitter,
+                    multiplier=self.retry_backoff,
                 )
                 await asyncio.sleep(delay)
 

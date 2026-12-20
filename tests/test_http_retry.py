@@ -149,7 +149,7 @@ class TestHttpRetry(unittest.IsolatedAsyncioTestCase):
         """Test custom retry configuration."""
         custom_queue = HttpQueue(
             url="http://test.example.com",
-            max_retries=1,
+            max_retries=3,
             retry_delay=0.5,
             retry_backoff=3.0,
             retry_jitter=False,
@@ -161,11 +161,9 @@ class TestHttpRetry(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ServerTimeoutError):
                 await custom_queue._send("enqueue", job="test")
 
-            # Should attempt max_retries + 1 times (2 total)
-            self.assertEqual(custom_queue.session.post.call_count, 2)
-            # Should sleep once with custom delay
-            self.assertEqual(mock_sleep.call_count, 1)
-            mock_sleep.assert_called_with(0.5)
+            self.assertEqual(custom_queue.session.post.call_count, 4)
+            delays = [call.args[0] for call in mock_sleep.await_args_list]
+            self.assertEqual(delays, [0.5, 1.5, 4.5])
 
     async def test_retry_disabled(self) -> None:
         """Test retry behavior when max_retries=0."""
