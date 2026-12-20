@@ -122,6 +122,26 @@ class Queue(ABC):
     async def sweep(self, lock: int = 60, abort: float = 5.0) -> list[str]:
         pass
 
+    async def _retry_swept(self, job: Job, abort: float) -> None:
+        """
+        Retry (or finish) a job the sweep aborted, from its stored record, unless its worker has
+        since ended it, retried it or marked it active: then the worker owns it.
+        """
+        try:
+            await job.refresh(abort)
+        except TimeoutError:
+            logger.info("Could not abort job %s", job.id)
+            await job.refresh()
+
+        if job.status not in (Status.ABORTING, Status.ABORTED):
+            logger.info("Not retrying swept job %s: its worker left it %s", job.id, job.status)
+            return
+
+        if job.retryable:
+            await self.retry(job, error=self.swept_error_message)
+        else:
+            await self.finish(job, Status.ABORTED, error=self.swept_error_message)
+
     async def notify(self, job: Job) -> None:
         pass
 

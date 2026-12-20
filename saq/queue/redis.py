@@ -81,7 +81,7 @@ class RedisQueue(Queue):
         self._schedule_script: AsyncScript | None = None
         self._enqueue_script: AsyncScript | None = None
         self._cleanup_script: AsyncScript | None = None
-        self._sweep_abort_script: AsyncScript | None = None
+        self._abort_script: AsyncScript | None = None
         self._incomplete = self.namespace("incomplete")
         self._queued = self.namespace("queued")
         self._active = self.namespace("active")
@@ -268,7 +268,7 @@ class RedisQueue(Queue):
 
             if job:
                 if job.stuck or (job.status != Status.ACTIVE and unchanged):
-                    if not await self._abort_swept(job, job_bytes):
+                    if await self._abort_job(job, expected=job_bytes) is None:
                         logger.info(
                             "Not sweeping job %s: it changed since the sweep read it", job_id
                         )
@@ -292,56 +292,49 @@ class RedisQueue(Queue):
 
         return [job_id.decode("utf-8") for job_id in swept]
 
-    async def _abort_swept(self, job: Job, job_bytes: bytes, ttl: float = 5) -> bool:
-        """Abort a job the sweep read, as `abort` does, only if its record is still `job_bytes`."""
-        if not self._sweep_abort_script:
-            self._sweep_abort_script = self.redis.register_script(
+    async def _abort_job(
+        self,
+        job: Job,
+        error: str | None = None,
+        ttl: float = 5,
+        expected: bytes | None = None,
+    ) -> tuple[int, int, int] | None:
+        """
+        Abort the job, only if its stored record is still `expected` (any record if None).
+
+        Returns the counts of queued, incomplete and active entries removed, or None if the
+        stored record is not `expected`.
+        """
+        if not self._abort_script:
+            self._abort_script = self.redis.register_script(
                 """
-                if redis.call('GET', KEYS[1]) ~= ARGV[1] then
-                    return 0
+                if ARGV[1] ~= '' and redis.call('GET', KEYS[1]) ~= ARGV[1] then
+                    return nil
                 end
-                redis.call('LREM', KEYS[2], 0, KEYS[1])
-                redis.call('ZREM', KEYS[3], KEYS[1])
-                redis.call('LREM', KEYS[4], 0, KEYS[1])
+                local dequeued = redis.call('LREM', KEYS[2], 0, KEYS[1])
+                local incomplete = redis.call('ZREM', KEYS[3], KEYS[1])
+                local active = redis.call('LREM', KEYS[4], 0, KEYS[1])
                 redis.call('SET', KEYS[1], ARGV[2])
                 redis.call('SETEX', KEYS[5], ARGV[3], ARGV[4])
                 redis.call('PUBLISH', KEYS[1], ARGV[5])
-                return 1
+                return {dequeued, incomplete, active}
                 """
             )
 
-        error = self.swept_error_message
+        error = error or self.swept_error_message
         job.status = Status.ABORTING
         job.error = error
 
         async with self._op_sem:
-            return bool(
-                await self._sweep_abort_script(
-                    keys=[job.id, self._queued, self._incomplete, self._active, job.abort_id],
-                    args=[job_bytes, self.serialize(job), int(ttl), error, job.status],
-                    client=self.redis,
-                )
+            counts = await self._abort_script(
+                keys=[job.id, self._queued, self._incomplete, self._active, job.abort_id],
+                args=[expected or "", self.serialize(job), int(ttl), error, job.status],
+                client=self.redis,
             )
-
-    async def _retry_swept(self, job: Job, abort: float) -> None:
-        """
-        Retry (or finish) a job the sweep aborted, from its stored record, unless its worker has
-        since ended it, retried it or marked it active: then the worker owns it.
-        """
-        try:
-            await job.refresh(abort)
-        except TimeoutError:
-            logger.info("Could not abort job %s", job.id)
-            await job.refresh()
-
-        if job.status not in (Status.ABORTING, Status.ABORTED):
-            logger.info("Not retrying swept job %s: its worker left it %s", job.id, job.status)
-            return
-
-        if job.retryable:
-            await self.retry(job, error=self.swept_error_message)
-        else:
-            await self.finish(job, Status.ABORTED, error=self.swept_error_message)
+        if counts is None:
+            return None
+        dequeued, incomplete, active = counts
+        return dequeued, incomplete, active
 
     async def notify(self, job: Job) -> None:
         await self.redis.publish(job.id, job.status)
@@ -392,26 +385,15 @@ class RedisQueue(Queue):
             return self.deserialize(await self.redis.get(job_id))
 
     async def abort(self, job: Job, error: str, ttl: float = 5) -> None:
-        async with self._op_sem:
-            async with self.redis.pipeline(transaction=True) as pipe:
-                job.status = Status.ABORTING
-                job.error = error
+        counts = await self._abort_job(job, error, ttl)
+        assert counts is not None
+        dequeued, incomplete, active = counts
 
-                dequeued, incomplete, active, *_ = await (
-                    pipe.lrem(self._queued, 0, job.id)
-                    .zrem(self._incomplete, job.id)
-                    .lrem(self._active, 0, job.id)
-                    .set(job.id, self.serialize(job))
-                    .setex(job.abort_id, ttl, error)
-                    .publish(job.id, job.status)
-                    .execute()
-                )
-
-            # A job scheduled for later, or waiting out a retry delay, is in neither
-            # queued nor active, so no worker will pick it up to finish the abort.
-            if dequeued or (incomplete and not active):
-                await self.finish(job, Status.ABORTED, error=error)
-                await self.redis.delete(job.abort_id)
+        # A job scheduled for later, or waiting out a retry delay, is in neither
+        # queued nor active, so no worker will pick it up to finish the abort.
+        if dequeued or (incomplete and not active):
+            await self.finish(job, Status.ABORTED, error=error)
+            await self.redis.delete(job.abort_id)
 
     async def dequeue(self, timeout: float = 0.0, poll_interval: float = 0.0) -> Job | None:
         if await self.version() < (6, 2, 0):

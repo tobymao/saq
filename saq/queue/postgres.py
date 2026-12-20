@@ -441,21 +441,39 @@ class PostgresQueue(Queue):
             if not job.stuck:
                 continue
 
+            if not await self._abort_swept(job, job_bytes):
+                logger.info("Not sweeping job %s: it changed since the sweep read it", key)
+                continue
+
             swept.append(key)
             logger.info("Sweeping %s", job.info(logger.isEnabledFor(logging.DEBUG)))
-
-            await self.abort(job, error=self.swept_error_message)
-
-            try:
-                await job.refresh(abort)
-            except TimeoutError:
-                logger.info("Could not abort job %s", key)
-
-            if job.retryable:
-                await self.retry(job, error=self.swept_error_message)
-            else:
-                await self.finish(job, Status.ABORTED, error=self.swept_error_message)
+            await self._retry_swept(job, abort)
         return swept
+
+    async def _abort_swept(self, job: Job, job_bytes: bytes) -> bool:
+        """Abort a job the sweep read, only if its stored record is still `job_bytes`."""
+        job.status = Status.ABORTING
+        job.error = self.swept_error_message
+        async with self.pool.connection() as conn, conn.cursor() as cursor:
+            await cursor.execute(
+                SQL(
+                    dedent(
+                        """
+                        UPDATE {jobs_table}
+                        SET job = %(job)s, status = %(status)s
+                        WHERE key = %(key)s AND queue = %(queue)s AND job = %(expected)s
+                        """
+                    )
+                ).format(jobs_table=self.jobs_table),
+                {
+                    "job": self.serialize(job),
+                    "status": job.status,
+                    "key": job.key,
+                    "queue": self.name,
+                    "expected": job_bytes,
+                },
+            )
+            return cursor.rowcount == 1
 
     async def _update(self, job: Job, status: Status | None = None, **kwargs: t.Any) -> None:
         expire_at = kwargs.pop("expire_at", -1)
@@ -579,7 +597,7 @@ class PostgresQueue(Queue):
                     break
 
     async def abort(self, job: Job, error: str, ttl: float = 5) -> None:
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
             status = await self.get_job_status(job.key, for_update=True, connection=conn)
             if not status or status == Status.QUEUED:
                 await self.finish(job, Status.ABORTED, error=error, connection=conn)
