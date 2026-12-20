@@ -81,11 +81,13 @@ class RedisQueue(Queue):
         self._schedule_script: AsyncScript | None = None
         self._enqueue_script: AsyncScript | None = None
         self._cleanup_script: AsyncScript | None = None
+        self._sweep_abort_script: AsyncScript | None = None
         self._incomplete = self.namespace("incomplete")
         self._queued = self.namespace("queued")
         self._active = self.namespace("active")
         self._schedule = self.namespace("schedule")
         self._sweep = self.namespace("sweep")
+        self._swept_seen = self.namespace("sweep_seen")
         self._stats = self.namespace("stats")
         self._op_sem = asyncio.Semaphore(max_concurrent_ops)
         self._pubsub = PubSubMultiplexer(redis.pubsub(), prefix=f"{ID_PREFIX}{self.name}")
@@ -213,14 +215,42 @@ class RedisQueue(Queue):
         ]
 
     async def sweep(self, lock: int = 60, abort: float = 5.0) -> list[str]:
+        """
+        Sweep the active list: abort and retry (or finish) the jobs no live worker holds.
+
+        A job in the active list whose status isn't active is swept only once a previous sweep
+        saw its record unchanged: a worker moves a job to the active list before it marks it
+        active, so a job read in between belongs to a live worker, and its record changes
+        before the next sweep. A dead worker's job is swept one sweep later. A job that is
+        stuck (past its timeout or heartbeat) is swept at once, as before.
+
+        A swept job is aborted only if its record is still the one the sweep read, and after the
+        abort it is retried or finished from its stored record, and only if no worker has since
+        ended it, retried it or marked it active.
+        """
         if not self._cleanup_script:
             self._cleanup_script = self.redis.register_script(
                 """
                 local id_jobs = {}
                 if redis.call('EXISTS', KEYS[1]) == 0 then
                     redis.call('SETEX', KEYS[1], ARGV[1], 1)
+                    local seen = {}
+                    local previous = redis.call('HGETALL', KEYS[3])
+                    for i = 1, #previous, 2 do
+                        seen[previous[i]] = previous[i + 1]
+                    end
+                    redis.call('DEL', KEYS[3])
                     for i, v in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
-                        id_jobs[i] = {v, redis.call('GET', v)}
+                        local job = redis.call('GET', v)
+                        local unchanged = 0
+                        if job then
+                            local digest = redis.sha1hex(job)
+                            redis.call('HSET', KEYS[3], v, digest)
+                            if seen[v] == digest then
+                                unchanged = 1
+                            end
+                        end
+                        id_jobs[i] = {v, job, unchanged}
                     end
                 end
                 return id_jobs
@@ -228,33 +258,29 @@ class RedisQueue(Queue):
             )
 
         id_jobs = await self._cleanup_script(
-            keys=[self._sweep, self._active], args=[lock], client=self.redis
+            keys=[self._sweep, self._active, self._swept_seen], args=[lock], client=self.redis
         )
 
         swept = []
 
-        for job_id, job_bytes in id_jobs:
+        for job_id, job_bytes, unchanged in id_jobs:
             job = self.deserialize(job_bytes)
 
             if job:
-                if job.status != Status.ACTIVE or job.stuck:
+                if job.stuck or (job.status != Status.ACTIVE and unchanged):
+                    if not await self._abort_swept(job, job_bytes):
+                        logger.info(
+                            "Not sweeping job %s: it changed since the sweep read it", job_id
+                        )
+                        continue
+
                     logger.info(
                         "Sweeping job %s",
                         job.info(logger.isEnabledFor(logging.DEBUG)),
                     )
                     swept.append(job_id)
 
-                    await self.abort(job, error=self.swept_error_message)
-
-                    try:
-                        await job.refresh(abort)
-                    except TimeoutError:
-                        logger.info("Could not abort job %s", job_id)
-
-                    if job.retryable:
-                        await self.retry(job, error=self.swept_error_message)
-                    else:
-                        await self.finish(job, Status.ABORTED, error=self.swept_error_message)
+                    await self._retry_swept(job, abort)
             else:
                 swept.append(job_id)
 
@@ -265,6 +291,57 @@ class RedisQueue(Queue):
                 logger.info("Sweeping missing job %s", job_id)
 
         return [job_id.decode("utf-8") for job_id in swept]
+
+    async def _abort_swept(self, job: Job, job_bytes: bytes, ttl: float = 5) -> bool:
+        """Abort a job the sweep read, as `abort` does, only if its record is still `job_bytes`."""
+        if not self._sweep_abort_script:
+            self._sweep_abort_script = self.redis.register_script(
+                """
+                if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+                    return 0
+                end
+                redis.call('LREM', KEYS[2], 0, KEYS[1])
+                redis.call('ZREM', KEYS[3], KEYS[1])
+                redis.call('LREM', KEYS[4], 0, KEYS[1])
+                redis.call('SET', KEYS[1], ARGV[2])
+                redis.call('SETEX', KEYS[5], ARGV[3], ARGV[4])
+                redis.call('PUBLISH', KEYS[1], ARGV[5])
+                return 1
+                """
+            )
+
+        error = self.swept_error_message
+        job.status = Status.ABORTING
+        job.error = error
+
+        async with self._op_sem:
+            return bool(
+                await self._sweep_abort_script(
+                    keys=[job.id, self._queued, self._incomplete, self._active, job.abort_id],
+                    args=[job_bytes, self.serialize(job), int(ttl), error, job.status],
+                    client=self.redis,
+                )
+            )
+
+    async def _retry_swept(self, job: Job, abort: float) -> None:
+        """
+        Retry (or finish) a job the sweep aborted, from its stored record, unless its worker has
+        since ended it, retried it or marked it active: then the worker owns it.
+        """
+        try:
+            await job.refresh(abort)
+        except TimeoutError:
+            logger.info("Could not abort job %s", job.id)
+            await job.refresh()
+
+        if job.status not in (Status.ABORTING, Status.ABORTED):
+            logger.info("Not retrying swept job %s: its worker left it %s", job.id, job.status)
+            return
+
+        if job.retryable:
+            await self.retry(job, error=self.swept_error_message)
+        else:
+            await self.finish(job, Status.ABORTED, error=self.swept_error_message)
 
     async def notify(self, job: Job) -> None:
         await self.redis.publish(job.id, job.status)
