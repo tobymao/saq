@@ -60,6 +60,10 @@ async def error(_ctx: Context) -> t.NoReturn:
     raise ValueError("oops")
 
 
+async def unserializable(_ctx: Context) -> object:
+    return object()
+
+
 def sync_echo_ctx(_ctx: Context) -> str:
     return ctx_var.get()
 
@@ -78,6 +82,7 @@ FUNCTIONS: list[Function[Context]] = [
     error,
     sync_echo_ctx,
     recurse,
+    unserializable,
 ]
 
 
@@ -188,6 +193,21 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.attempts, 2)
         self.assertEqual(job.status, Status.FAILED)
         assert job.error is not None and 'ValueError("oops")' in job.error
+
+    @mock.patch("saq.worker.logger")
+    async def test_unserializable_result(self, _mock_logger: MagicMock) -> None:
+        job = await self.enqueue("unserializable", retries=2)
+        await self.worker.process()
+        await job.refresh()
+        self.assertEqual(job.attempts, 1)
+        self.assertEqual(job.status, Status.QUEUED)
+        assert job.error is not None and "not JSON serializable" in job.error
+
+        await self.worker.process()
+        await job.refresh()
+        self.assertEqual(job.attempts, 2)
+        self.assertEqual(job.status, Status.FAILED)
+        assert job.error is not None and "not JSON serializable" in job.error
 
     def test_stop(self) -> None:
         loop = asyncio.new_event_loop()

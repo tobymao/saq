@@ -305,6 +305,8 @@ class Queue(ABC):
 
     async def retry(self, job: Job, error: str | None) -> None:
         job.status = Status.QUEUED
+        # finish() leaves its result here when it could not be serialized
+        job.result = None
         job.error = error
         job.completed = 0
         job.started = 0
