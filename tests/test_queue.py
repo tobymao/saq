@@ -13,6 +13,7 @@ from unittest import mock
 
 from aiohttp import ClientResponseError
 from psycopg.sql import SQL
+from psycopg_pool import AsyncConnectionPool
 
 from saq.errors import InvalidUrlError
 from saq.job import Job, Status
@@ -863,6 +864,22 @@ class TestPostgresQueue(TestQueue):
     @unittest.skip("Not implemented")
     async def test_job_key(self) -> None:
         pass
+
+    async def test_iter_jobs_allows_updates_with_one_connection(self) -> None:
+        await self.queue.enqueue("test")
+        async with AsyncConnectionPool(
+            self.queue.pool.conninfo,
+            min_size=1,
+            max_size=1,
+            timeout=1,
+            kwargs={"autocommit": True},
+            open=False,
+        ) as pool:
+            queue = PostgresQueue(pool=pool)
+            await queue.connect()
+            async for job in queue.iter_jobs():
+                await job.update(status=Status.ACTIVE)
+            self.assertEqual(await queue.count("active"), 1)
 
     async def test_dequeue_takes_job_buffered_while_waiting(self) -> None:
         # a concurrent fetch (a schedule tick serving this waiter) can land a job
