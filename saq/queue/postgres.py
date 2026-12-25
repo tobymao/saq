@@ -558,10 +558,9 @@ class PostgresQueue(Queue):
     ) -> t.AsyncIterator[Job]:
         if statuses is None:
             statuses = list(Status)
-        async with self.pool.connection() as conn, conn.cursor() as cursor:
-            last_key = ""
-
-            while True:
+        last_key = ""
+        while True:
+            async with self.pool.connection() as conn, conn.cursor() as cursor:
                 await cursor.execute(
                     SQL(
                         dedent(
@@ -587,14 +586,14 @@ class PostgresQueue(Queue):
 
                 rows = await cursor.fetchall()
 
-                if rows:
-                    for key, job_bytes, status in rows:
-                        last_key = key
-                        job = self.deserialize(job_bytes, status)
-                        if job:
-                            yield job
-                else:
-                    break
+            if not rows:
+                break
+
+            for key, job_bytes, status in rows:
+                last_key = key
+                job = self.deserialize(job_bytes, status)
+                if job:
+                    yield job
 
     async def abort(self, job: Job, error: str, ttl: float = 5) -> None:
         async with self.pool.connection() as conn, conn.transaction():
