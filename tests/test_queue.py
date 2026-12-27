@@ -1184,6 +1184,12 @@ class TestPostgresQueue(TestQueue):
         await job1.update(status=Status.COMPLETE)
         assert await self.dequeue()
 
+    async def test_group_key_does_not_block_ungrouped_jobs(self) -> None:
+        await self.enqueue("test", group_key=1)
+        assert await self.dequeue()
+        job = await self.enqueue("test")
+        self.assertEqual(await self.dequeue(timeout=1), job)
+
     async def test_priority(self) -> None:
         assert await self.enqueue("test", priority=-1)
         self.assertEqual(await self.count("queued"), 1)
