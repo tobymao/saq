@@ -685,13 +685,13 @@ class PostgresQueue(Queue):
                                 AND queue = %(queue)s
                                 AND %(now)s >= scheduled
                                 AND priority BETWEEN %(plow)s AND %(phigh)s
-                                AND group_key NOT IN (
+                                AND (group_key IS NULL OR group_key NOT IN (
                                   SELECT DISTINCT group_key
                                   FROM {jobs_table}
                                   WHERE status = 'active'
                                     AND queue = %(queue)s
                                     AND group_key IS NOT NULL
-                                )
+                                ))
                               ORDER BY priority, scheduled
                               LIMIT %(limit)s
                               FOR UPDATE SKIP LOCKED
