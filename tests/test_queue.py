@@ -577,6 +577,34 @@ class TestRedisQueue(TestQueue):
             await self.queue.notify(job)
             await asyncio.sleep(0.01)
 
+    async def test_disconnect_without_listening_does_not_wait_for_redis(self) -> None:
+        # A server that accepts connections and never answers, like a Redis that hangs
+        # without closing its sockets.
+        writers: list[asyncio.StreamWriter] = []
+
+        async def never_answer(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writers.append(writer)
+            await reader.read()
+
+        server = await asyncio.start_server(never_answer, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        async def stop_server() -> None:
+            for writer in writers:
+                writer.close()
+            server.close()
+            await server.wait_closed()
+
+        self.addAsyncCleanup(stop_server)
+        queue = t.cast("RedisQueue", Queue.from_url(f"redis://127.0.0.1:{port}"))
+
+        await asyncio.wait_for(queue.disconnect(), timeout=5)
+
+        # nothing needed a connection, so none was opened
+        self.assertEqual(writers, [])
+
     async def test_enqueue_scheduled(self) -> None:
         scheduled = time.time() + 10
         job = await self.enqueue("test", scheduled=scheduled)
