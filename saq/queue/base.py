@@ -10,6 +10,7 @@ import logging
 import typing as t
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
+from inspect import isawaitable
 from urllib.parse import urlparse
 
 from saq.errors import InvalidUrlError
@@ -21,7 +22,7 @@ from saq.job import (
     Status,
     get_default_job_key,
 )
-from saq.utils import iscoroutinefunction, now, wait_for
+from saq.utils import now, wait_for
 
 if t.TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Sequence
@@ -404,7 +405,7 @@ class Queue(ABC):
 
         Args:
             job_keys: iterable of job keys
-            callback: callback function, if it returns truthy, break
+            callback: callback function; await an awaitable result, then break if truthy
             timeout: if timeout is truthy, wait for timeout seconds
             poll_interval: Number of seconds between checking job status (default 0.5)
         """
@@ -415,10 +416,9 @@ class Queue(ABC):
                 for job in await self.jobs(job_keys):
                     if not job:
                         continue
-                    if iscoroutinefunction(callback):
-                        stop = await callback(job.id, job.status)
-                    else:
-                        stop = callback(job.id, job.status)
+                    stop = callback(job.id, job.status)
+                    if isawaitable(stop):
+                        stop = await stop
                     if stop:
                         return
                 await asyncio.sleep(poll_interval)
