@@ -30,6 +30,7 @@ from tests.helpers import (
     teardown_postgres,
     wait_for_status,
 )
+from tests.listen_callbacks import ListenCallbackTests
 
 if t.TYPE_CHECKING:
     from unittest.mock import MagicMock
@@ -61,7 +62,7 @@ class TestQueueError(unittest.IsolatedAsyncioTestCase):
             self.queue: RedisQueue = await self.create_queue()
 
 
-class TestQueue(unittest.IsolatedAsyncioTestCase):
+class TestQueue(ListenCallbackTests, unittest.IsolatedAsyncioTestCase):
     queue: Queue
     create_queue: t.Callable
 
