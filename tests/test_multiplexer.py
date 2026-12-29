@@ -15,6 +15,7 @@ class FailingPubSub:
 
     def __init__(self) -> None:
         self.get_message_calls = 0
+        self.connection = mock.Mock()
         self.psubscribe = mock.AsyncMock()
         self.punsubscribe = mock.AsyncMock()
 
@@ -54,3 +55,21 @@ class TestPubSubMultiplexer(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task.done())
         # cancelling during the pause is not caught, unlike cancelling during a read
         self.assertTrue(task.cancelled())
+
+
+class TestPubSubMultiplexerClose(unittest.IsolatedAsyncioTestCase):
+    async def test_close_skips_punsubscribe_without_a_connection(self) -> None:
+        pubsub = mock.Mock(connection=None, punsubscribe=mock.AsyncMock())
+        multiplexer = PubSubMultiplexer(pubsub, "saq:")
+
+        await multiplexer.close()
+
+        pubsub.punsubscribe.assert_not_called()
+
+    async def test_close_punsubscribes_with_a_connection(self) -> None:
+        pubsub = mock.Mock(connection=mock.Mock(), punsubscribe=mock.AsyncMock())
+        multiplexer = PubSubMultiplexer(pubsub, "saq:")
+
+        await multiplexer.close()
+
+        pubsub.punsubscribe.assert_awaited_once_with()

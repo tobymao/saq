@@ -560,4 +560,10 @@ class PubSubMultiplexer(Multiplexer):
                 await asyncio.sleep(1)
 
     async def _close(self) -> None:
+        # Without a connection there is no subscription to end. punsubscribe() would
+        # open a new connection just to send the command, and that blocks disconnect()
+        # for as long as Redis doesn't answer, which is forever if Redis hangs without
+        # closing the socket.
+        if self.pubsub.connection is None:
+            return
         await self.pubsub.punsubscribe()
